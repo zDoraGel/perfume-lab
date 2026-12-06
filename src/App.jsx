@@ -20,6 +20,7 @@ import PagePublicScent from './pages/PagePublicScent'
 import PageLogin from './pages/PageLogin'
 import PagePublicOrder from './pages/PagePublicOrder'
 import PageBackup from './pages/PageBackup'
+import PageGiveaways from './pages/PageGiveaways'
 import { supabase } from './lib/supabase'
 
 const NAV = [
@@ -39,9 +40,10 @@ const ORDERS_SUBTABS = [
 ]
 
 const FINANCE_SUBTABS = [
-  { id:'report',   label:'Report' },
-  { id:'expenses', label:'Expenses' },
-  { id:'export',   label:'Export' },
+  { id:'report',    label:'Report' },
+  { id:'expenses',  label:'Expenses' },
+  { id:'giveaways', label:'แจก/ของแถม' },
+  { id:'export',    label:'Export' },
 ]
 
 const MORE_SUBTABS = [
@@ -209,6 +211,7 @@ function Dashboard({ onLogout }) {
             <SubTabBar items={FINANCE_SUBTABS} active={financeSub} onChange={setFinanceSub}/>
             {financeSub === 'report'   && <PageReport/>}
             {financeSub === 'expenses' && <PageExpenses onBack={() => setTab('dashboard')}/>}
+            {financeSub === 'giveaways' && <PageGiveaways/>}
             {financeSub === 'export'   && <PageExport/>}
           </>
         )}

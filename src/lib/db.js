@@ -331,6 +331,37 @@ export const db = {
     return { success: true, log: data, cost: costOfGiveaway }
   },
 
+  // ── ประวัติการแจก — อ่าน giveaway_logs กลับมาดู (เดิมเขียนลงไปแล้วไม่มีที่ไหนอ่าน) ──
+  // คืนรายการเรียงใหม่→เก่า พร้อมชื่อสูตรและขนาดขวดของ batch ที่ถูกแจก
+  async getGiveaways() {
+    const { data, error } = await supabase
+      .from('giveaway_logs')
+      .select('*, formula:formulas(name), batch:production_batches(bottle_ml, concentration)')
+      .order('given_at', { ascending: false })
+      .order('id', { ascending: false })
+    if (error) {
+      console.error('getGiveaways error:', error)
+      return []
+    }
+    return (data || []).map(g => ({
+      ...g,
+      formula_name: g.formula?.name || null,
+      bottle_ml:    g.batch?.bottle_ml ?? null,
+      concentration: g.batch?.concentration ?? null,
+    }))
+  },
+
+  // แก้หมายเหตุ/ชื่อคนรับย้อนหลัง (เผื่อพิมพ์ผิดหรือจำได้ทีหลัง)
+  async updateGiveawayNote(id, note) {
+    const { error } = await supabase
+      .from('giveaway_logs').update({ note: note || null }).eq('id', id)
+    if (error) {
+      console.error('updateGiveawayNote error:', error)
+      return { ok: false, error: error.message }
+    }
+    return { ok: true }
+  },
+
   // ── Accords ────────────────────────────────────────────────────────────────
   async getAccords() {
     const { data } = await supabase.from('accords').select('*')
