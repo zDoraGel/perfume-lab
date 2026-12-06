@@ -123,9 +123,9 @@ export default function PageGiveaways() {
       )}
 
       {groups.map(grp => (
-        <div key={grp.key} style={{ marginBottom:18 }}>
+        <div key={grp.key} style={{ marginBottom:14 }}>
           <div style={{ display:'flex', justifyContent:'space-between', alignItems:'baseline',
-            marginBottom:8, paddingBottom:6, borderBottom:`1px solid ${S.border}` }}>
+            marginBottom:6, paddingBottom:4, borderBottom:`1px solid ${S.border}` }}>
             <span style={{ fontSize:12, fontWeight:700, color:S.gold,
               letterSpacing:1, textTransform:'uppercase' }}>{grp.key}</span>
             <span style={{ fontSize:11, color:S.textLt }}>
@@ -133,56 +133,50 @@ export default function PageGiveaways() {
             </span>
           </div>
 
-          <div style={{ display:'flex', flexDirection:'column', gap:8 }}>
+          <div style={{ display:'grid', gap:6, textAlign:'left',
+            gridTemplateColumns:'repeat(auto-fill, minmax(250px, 1fr))' }}>
             {grp.items.map(g => (
               <div key={g.id} style={{ background:S.white, border:`1px solid ${S.border}`,
-                borderRadius:10, padding:'11px 13px' }}>
-                <div style={{ display:'flex', justifyContent:'space-between',
-                  alignItems:'flex-start', gap:10 }}>
-                  <div style={{ minWidth:0, flex:1 }}>
-                    {/* ใครได้ไป — ตัวเด่นสุด เพราะเป็นสิ่งที่เปิดหน้านี้มาหา */}
-                    {editId === g.id ? (
-                      <div style={{ display:'flex', gap:6, marginBottom:5 }}>
-                        <input value={editText} autoFocus
-                          onChange={e => setEditText(e.target.value)}
-                          onKeyDown={e => { if (e.key === 'Enter') saveNote(g.id) }}
-                          style={{ ...inputStyle, fontSize:12.5, padding:'6px 9px' }}/>
-                        <button onClick={() => saveNote(g.id)} disabled={saving}
-                          style={{ fontSize:11, fontWeight:600, color:'#fff', background:S.gold,
-                            border:'none', borderRadius:8, padding:'0 12px', cursor:'pointer',
-                            whiteSpace:'nowrap' }}>บันทึก</button>
-                        <button onClick={() => setEditId(null)}
-                          style={{ fontSize:11, color:S.textLt, background:'none',
-                            border:'none', cursor:'pointer' }}>×</button>
-                      </div>
-                    ) : (
-                      <div onClick={() => { setEditId(g.id); setEditText(g.note || '') }}
-                        style={{ fontSize:13.5, fontWeight:600, color: g.note ? S.ink : S.textLt,
-                          cursor:'pointer', marginBottom:4, lineHeight:1.4 }}>
-                        {g.note || 'ไม่ได้บันทึกว่าให้ใคร — แตะเพื่อเพิ่ม'}
-                      </div>
-                    )}
-
-                    <div style={{ fontSize:11.5, color:S.textMid }}>
-                      {g.formula_name || '(ไม่ผูกกับ batch)'}
-                      {g.bottle_ml ? ` · ขวด ${g.bottle_ml}ml` : ''}
-                      {g.concentration ? ` · ${g.concentration}` : ''}
-                    </div>
-                    <div style={{ fontSize:11, color:S.textLt, marginTop:2 }}>
-                      {dayLabel(g.given_at)} · แจกไป {g.ml_given}ml
-                      {g.bottles_equivalent != null
-                        ? ` (≈${Number(g.bottles_equivalent).toFixed(1)} ขวด)` : ''}
-                    </div>
+                borderRadius:8, padding:'8px 11px', textAlign:'left' }}>
+                {editId === g.id ? (
+                  <div style={{ display:'flex', gap:5 }}>
+                    <input value={editText} autoFocus
+                      onChange={e => setEditText(e.target.value)}
+                      onKeyDown={e => { if (e.key === 'Enter') saveNote(g.id) }}
+                      style={{ ...inputStyle, fontSize:12.5, padding:'5px 8px' }}/>
+                    <button onClick={() => saveNote(g.id)} disabled={saving}
+                      style={{ fontSize:11, fontWeight:600, color:'#fff', background:S.gold,
+                        border:'none', borderRadius:7, padding:'0 10px', cursor:'pointer',
+                        whiteSpace:'nowrap' }}>ตกลง</button>
+                    <button onClick={() => setEditId(null)}
+                      style={{ fontSize:13, color:S.textLt, background:'none',
+                        border:'none', cursor:'pointer', padding:'0 2px' }}>×</button>
                   </div>
-
-                  <div style={{ textAlign:'right', flexShrink:0 }}>
-                    <div style={{ fontSize:14, fontWeight:700, color:S.gold,
-                      fontFamily:'Cormorant Garamond,serif' }}>
-                      ฿{Math.round(Number(g.cost) || 0).toLocaleString()}
+                ) : (
+                  <>
+                    {/* บรรทัดบน: ใครได้ไป + ต้นทุน */}
+                    <div style={{ display:'flex', justifyContent:'space-between',
+                      alignItems:'baseline', gap:8 }}>
+                      <span onClick={() => { setEditId(g.id); setEditText(g.note || '') }}
+                        style={{ fontSize:12.5, fontWeight:600, cursor:'pointer',
+                          color: g.note ? S.ink : S.textLt, overflow:'hidden',
+                          textOverflow:'ellipsis', whiteSpace:'nowrap' }}>
+                        {g.note || 'ไม่ได้บันทึกว่าให้ใคร'}
+                      </span>
+                      <span style={{ fontSize:12, fontWeight:600, color:S.gold, flexShrink:0 }}>
+                        ฿{Math.round(Number(g.cost) || 0).toLocaleString()}
+                      </span>
                     </div>
-                    <div style={{ fontSize:9, color:S.textLt }}>ต้นทุน</div>
-                  </div>
-                </div>
+                    {/* บรรทัดล่าง: กลิ่น ขนาด วันที่ — รวบเป็นบรรทัดเดียว */}
+                    <div style={{ fontSize:10.5, color:S.textLt, marginTop:2,
+                      overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}>
+                      {g.formula_name || '(ไม่ผูก batch)'}
+                      {g.bottle_ml ? ` ${g.bottle_ml}ml` : ''}
+                      {' · '}{g.ml_given}ml
+                      {' · '}{dayLabel(g.given_at)}
+                    </div>
+                  </>
+                )}
               </div>
             ))}
           </div>
