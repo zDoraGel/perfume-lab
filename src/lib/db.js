@@ -638,6 +638,11 @@ export const db = {
   //   - หักเฉพาะ batch ที่ bottle_ml ตรงกับที่ขาย และบรรจุขวดแล้ว (stage = 'bottled')
   //   - เรียง FIFO ตาม produced_at (ของเก่าออกก่อน)
   //   - ถ้าไม่มี batch ขนาดนั้น → error ชัดเจน ไม่ไปกินขนาดอื่นหรือหัวเชื้อมั่ว
+  //
+  // ✅ ทำงาน 2 รอบ: วางแผนทั้งออเดอร์ให้ผ่านก่อน แล้วค่อยเขียน DB
+  //    เดิมเขียนทีละรายการระหว่างวน — ถ้ารายการที่ 2 พัง รายการที่ 1 ที่หักไปแล้ว
+  //    ไม่ถูกคืน แล้ว order ก็ยังไม่ถูก mark เป็น paid พอกดจ่ายซ้ำก็หักเพิ่มอีกรอบ
+  //    สต็อกเลยลดลงเรื่อยๆ ทั้งที่ยังขายไม่ได้สักขวด
   async deductStockForOrder(orderId) {
     try {
       const { data: order } = await supabase
@@ -656,10 +661,13 @@ export const db = {
         return { success: true, orderId, deductions: [], message: 'No items to deduct' }
       }
 
-      const deductions = []
-      const versionCache = {} // formula_id -> versionId (กันดึงซ้ำถ้า order มีหลาย item ของสูตรเดียวกัน)
+      const versionCache = {}   // formula_id -> versionId
+      const batchCache   = {}   // formula_id -> batches (กันดึงซ้ำ)
+      const takenByBatch = {}   // batch_id  -> จำนวนที่จองไว้แล้วในออเดอร์นี้
+      const plan         = []   // แผนการหัก — ยังไม่เขียน DB
       let totalCogs = 0
 
+      // ── รอบที่ 1: วางแผน + ตรวจทุกรายการ (อ่านอย่างเดียว ไม่เขียนอะไรเลย) ──
       for (const item of orderItems) {
         const { formula_id, qty, bottle_ml: itemBottleMl } = item
 
@@ -668,22 +676,32 @@ export const db = {
           throw new Error(`order_item ${item.id}: qty ไม่ถูกต้อง (${qty})`)
         }
 
-        const { data: allBatches } = await supabase
-          .from('production_batches').select('*')
-          .eq('formula_id', formula_id)
-          .order('produced_at', { ascending: true })
-        if (!allBatches || allBatches.length === 0) {
-          throw new Error(`ไม่พบ batch ของสูตร ${formula_id}`)
+        if (!(formula_id in batchCache)) {
+          const { data } = await supabase
+            .from('production_batches').select('*')
+            .eq('formula_id', formula_id)
+            .order('produced_at', { ascending: true })
+          batchCache[formula_id] = data || []
+        }
+        const allBatches = batchCache[formula_id]
+
+        // ชื่อสูตรไว้ใช้ในข้อความ error ให้อ่านรู้เรื่อง
+        let fname = `สูตร ${formula_id}`
+        try {
+          const { data: f } = await supabase
+            .from('formulas').select('name').eq('id', formula_id).single()
+          if (f?.name) fname = f.name
+        } catch { /* ใช้เลข id แทนถ้าดึงชื่อไม่ได้ */ }
+
+        if (allBatches.length === 0) {
+          throw new Error(`${fname}: ยังไม่เคยผลิตเลย — ผลิตก่อนถึงจะขายได้`)
         }
 
-        // ✅ นับเฉพาะที่บรรจุขวดแล้ว — หัวเชื้อ (stage = 'concentrate') ยังขายไม่ได้
         const bottled = allBatches.filter(b => b.stage === 'bottled')
         if (bottled.length === 0) {
-          throw new Error(`สูตร ${formula_id}: ยังไม่มี batch ที่บรรจุขวดแล้ว`)
+          throw new Error(`${fname}: มีแต่หัวเชื้อ ยังไม่ได้ผสมแอล+บรรจุขวด`)
         }
 
-        // ✅ หักเฉพาะ batch ที่ขนาดขวดตรงกับที่ขายจริง
-        // ถ้า item ไม่มี bottle_ml (ออเดอร์เก่า) ยอมให้ใช้ batch ที่บรรจุขวดแล้วขนาดไหนก็ได้
         const batches = itemBottleMl
           ? bottled.filter(b => Number(b.bottle_ml) === Number(itemBottleMl))
           : bottled
@@ -691,11 +709,10 @@ export const db = {
         if (batches.length === 0) {
           const sizes = [...new Set(bottled.map(b => b.bottle_ml))].join(', ')
           throw new Error(
-            `สูตร ${formula_id}: ไม่มี batch ขนาด ${itemBottleMl}ml (มีขนาด ${sizes}ml)`
+            `${fname}: ไม่มีขวดขนาด ${itemBottleMl}ml (ที่มีคือ ${sizes}ml)`
           )
         }
 
-        // หา version สำหรับคำนวณต้นทุน — ใช้ Final ก่อน ไม่งั้นใช้ตัวล่าสุด (cache ต่อสูตร)
         if (!(formula_id in versionCache)) {
           const versions = await this.getVersions(formula_id)
           const final = versions.find(v => v.is_final)
@@ -703,53 +720,64 @@ export const db = {
         }
         const versionId = versionCache[formula_id]
 
-        // ✅ ตัดเป็น "จำนวนขวด" จำนวนเต็ม ไม่แปลงไป-กลับผ่าน ml อีกแล้ว
         let remainingBottles = qtyBottles
 
         for (const batch of batches) {
           if (remainingBottles <= 0) break
 
-          const available = Math.floor((batch.qty_produced || 0) - (batch.qty_sold || 0))
+          // นับที่จองไว้แล้วในออเดอร์นี้ด้วย — กันสองรายการแย่ง batch เดียวกัน
+          const already   = takenByBatch[batch.id] || 0
+          const available = Math.floor((batch.qty_produced || 0) - (batch.qty_sold || 0) - already)
           if (available <= 0) continue
 
           const take = Math.min(remainingBottles, available)
-          const newQtySold = (batch.qty_sold || 0) + take
 
-          const { error: batchUpdateErr } = await supabase.from('production_batches')
-            .update({ qty_sold: newQtySold }).eq('id', batch.id)
-          if (batchUpdateErr) {
-            throw new Error(`อัปเดตสต็อก batch ${batch.id} ไม่สำเร็จ: ${batchUpdateErr.message}`)
-          }
-
-          // คำนวณต้นทุนจริงจาก batch ที่ถูกตัดก้อนนี้ ตามจำนวนขวดที่ตัดจริง
           let batchCost = 0
           if (versionId) {
             try {
               const unit = await this.getCostPerUnit(versionId, batch)
               batchCost = (unit.totalCostPerBottle || 0) * take
-              totalCogs += batchCost
             } catch (e) {
-              console.error('getCostPerUnit error during deduction:', e)
+              console.error('getCostPerUnit error during planning:', e)
             }
           }
 
-          deductions.push({
+          plan.push({
+            batch_id:    batch.id,
+            newQtySold:  (batch.qty_sold || 0) + already + take,
             formula_id,
-            batch_id: batch.id,
-            deduct_qty: take,
-            batch_bottle_ml: batch.bottle_ml,
+            deduct_qty:  take,
+            batch_bottle_ml:  batch.bottle_ml,
             batch_produced_at: batch.produced_at,
             cost: parseFloat(batchCost.toFixed(2)),
           })
 
+          takenByBatch[batch.id] = already + take
+          totalCogs += batchCost
           remainingBottles -= take
         }
 
         if (remainingBottles > 0) {
           throw new Error(
-            `สต็อกไม่พอ: สูตร ${formula_id} ขนาด ${itemBottleMl || '-'}ml ขาดอีก ${remainingBottles} ขวด`
+            `${fname}: สต็อกไม่พอ ขนาด ${itemBottleMl || '-'}ml ขาดอีก ${remainingBottles} ขวด`
           )
         }
+      }
+
+      // ── รอบที่ 2: ทุกอย่างผ่านแล้ว ค่อยเขียนลง DB ──
+      const written = []
+      for (const p of plan) {
+        const { error: batchUpdateErr } = await supabase.from('production_batches')
+          .update({ qty_sold: p.newQtySold }).eq('id', p.batch_id)
+        if (batchUpdateErr) {
+          // เขียนไปบางส่วนแล้วพัง — คืนค่าที่เพิ่งเขียนกลับ เพื่อไม่ให้สต็อกหายฟรี
+          for (const done of written) {
+            await supabase.from('production_batches')
+              .update({ qty_sold: done.prevQtySold }).eq('id', done.batch_id)
+          }
+          throw new Error(`อัปเดตสต็อก batch ${p.batch_id} ไม่สำเร็จ: ${batchUpdateErr.message}`)
+        }
+        written.push({ batch_id: p.batch_id, prevQtySold: p.newQtySold - p.deduct_qty })
       }
 
       // mark ว่าตัดสต็อกของ order นี้แล้ว พร้อมอัปเดต status เป็น paid + เก็บต้นทุนจริงไว้
@@ -757,10 +785,14 @@ export const db = {
         .update({ status: 'paid', stock_deducted: true, cogs: parseFloat(totalCogs.toFixed(2)) })
         .eq('id', orderId)
       if (orderUpdateErr) {
+        for (const done of written) {
+          await supabase.from('production_batches')
+            .update({ qty_sold: done.prevQtySold }).eq('id', done.batch_id)
+        }
         throw new Error(`อัปเดตสถานะ order ${orderId} ไม่สำเร็จ: ${orderUpdateErr.message}`)
       }
 
-      return { success: true, orderId, deductions, cogs: parseFloat(totalCogs.toFixed(2)),
+      return { success: true, orderId, deductions: plan, cogs: parseFloat(totalCogs.toFixed(2)),
         message: `Stock deducted successfully for order ${orderId}` }
     } catch (error) {
       console.error('deductStockForOrder error:', error)
@@ -834,7 +866,9 @@ export const db = {
   async getStock(formulaId) {
     const batches = await this.getBatches(formulaId)
     const map = {}
-    batches.forEach(b => {
+    // ✅ นับเฉพาะที่บรรจุขวดแล้ว — หัวเชื้อ (stage='concentrate') ยังขายไม่ได้
+    // ก่อนหน้านี้หัวเชื้อโผล่เป็นการ์ด "1 ขวด" ในหน้า STOCK ทั้งที่ยังไม่ได้ผสมแอล
+    batches.filter(b => b.stage === 'bottled').forEach(b => {
       const key = `${b.concentration}_${b.bottle_ml}`
       if (!map[key]) map[key] = { concentration: b.concentration, bottle_ml: b.bottle_ml, produced: 0, sold: 0, giveaway: 0 }
       map[key].produced += b.qty_produced
@@ -842,6 +876,40 @@ export const db = {
       map[key].giveaway += b.giveaway_bottles_equivalent || 0
     })
     return Object.values(map).map(s => ({ ...s, remaining: s.produced - s.sold - s.giveaway }))
+  },
+
+  // ── สต็อกที่ขายได้จริง ทุกสูตรในครั้งเดียว ─────────────────────────────────
+  // ใช้คุมช่องเลือกน้ำหอมตอนเปิดบิล — กันเลือกตัวที่ยังไม่ได้ผลิต/หมดแล้ว
+  // อ่านจาก view product_stock ซึ่งนับเฉพาะ stage='bottled' (หัวเชื้อไม่ถูกนับเป็นของพร้อมขาย)
+  // คืนเป็น map: formula_id -> { name, sizes:[{bottle_ml, concentration, remaining}], totalRemaining }
+  async getSellableStock() {
+    const { data, error } = await supabase
+      .from('product_stock')
+      .select('formula_id, formula_name, concentration, bottle_ml, stock_remaining')
+    if (error) {
+      console.error('getSellableStock error:', error)
+      return {}
+    }
+    const map = {}
+    ;(data || []).forEach(r => {
+      const remaining = Math.floor(Number(r.stock_remaining) || 0)
+      if (!map[r.formula_id]) {
+        map[r.formula_id] = {
+          formula_id: r.formula_id,
+          name: r.formula_name,
+          sizes: [],
+          totalRemaining: 0,
+        }
+      }
+      map[r.formula_id].sizes.push({
+        bottle_ml: r.bottle_ml,
+        concentration: r.concentration,
+        remaining,
+      })
+      map[r.formula_id].totalRemaining += remaining
+    })
+    Object.values(map).forEach(f => f.sizes.sort((a, b) => a.bottle_ml - b.bottle_ml))
+    return map
   },
 
   // ── Dashboard ──────────────────────────────────────────────────────────────
@@ -856,7 +924,8 @@ export const db = {
   async getProductionSummary() {
     const batches = await this.getAllBatchesWithFormula()
     const map = {}
-    batches.forEach(b => {
+    // ✅ นับเฉพาะที่บรรจุขวดแล้ว เหมือน getStock
+    batches.filter(b => b.stage === 'bottled').forEach(b => {
       const id = b.formula_id
       if (!map[id]) map[id] = {
         formula_id: id,
@@ -872,7 +941,8 @@ export const db = {
   async getMonthlySeries() {
     const batches = await this.getAllBatchesWithFormula()
     const map = {}
-    batches.forEach(b => {
+    // ✅ นับเฉพาะที่บรรจุขวดแล้ว เหมือน getStock
+    batches.filter(b => b.stage === 'bottled').forEach(b => {
       const d     = new Date(b.produced_at)
       const key   = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}`
       const label = d.toLocaleDateString('en-US', { month:'short', year:'2-digit' })

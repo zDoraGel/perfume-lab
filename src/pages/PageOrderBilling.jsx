@@ -42,7 +42,7 @@ const WELCOME_DISCOUNT = 100         // ลูกค้าใหม่ลด 100
 const WELCOME_MIN_PURCHASE = 450     // ต้องซื้อครบยอดนี้ถึงใช้ Welcome Gift ได้ (กันขาดทุนเวลาซื้อของชิ้นเล็ก เช่น 5ml)
 const WELCOME_VALID_DAYS = 30        // ใช้ได้ภายใน 30 วันหลังสมัคร ถ้าเกินแล้วไม่เคยใช้ก็หมดสิทธิ์
 const BIRTHDAY_BONUS_POINTS = 5      // โบนัสวันเกิด +5 แต้ม เมื่อซื้อในเดือนเกิด
-const BOTTLE_SIZES = [5, 15, 30, 50, 100]
+const BOTTLE_SIZES = [5, 10, 15, 30, 50, 100]
 // ราคาเต็มตามขนาดขวด (fix ไว้ก่อน — ถ้าจะเปลี่ยนราคาทีหลังแก้ตรงนี้จุดเดียว)
 const BOTTLE_SIZE_PRICES = { 5: 159, 15: 469, 30: 859 } // 50ml, 100ml ยังไม่ fix ราคา — กรอกเองตามปกติ
 
@@ -62,6 +62,14 @@ function isWithinDays(dateStr, days) {
   return (Date.now() - created.getTime()) <= days * 24 * 60 * 60 * 1000
 }
 
+// จัดกลุ่มใน dropdown ตามสถานะ lot — แต่ "มีของไหม" เป็นตัวตัดสินว่าโผล่หรือไม่โผล่
+// (เดิมกรองด้วย lot_status='active' อย่างเดียว ของที่ผลิตแล้วแต่ status เป็น planned เลยขายไม่ได้)
+const LOT_GROUPS = [
+  { key:'active',  label:'พร้อมขาย' },
+  { key:'special', label:'พิเศษ / Limited' },
+  { key:'planned', label:'ยังไม่เปิดตัว (แต่มีของ)' },
+]
+
 const CHANNELS = [
   { value:'app',       label:'แอป (QR PromptPay)' },
   { value:'facebook',  label:'Facebook' },
@@ -72,7 +80,7 @@ const CHANNELS = [
 ]
 
 // ── ฟอร์มสร้างออเดอร์ใหม่ ────────────────────────────────────────────────────────
-function NewOrderForm({ formulas, customers, orders, discoverySets, onDiscoverySetsChanged, onSaved, onOrderSaved, onViewHistory }) {
+function NewOrderForm({ formulas, customers, orders, discoverySets, stockMap, onDiscoverySetsChanged, onSaved, onOrderSaved, onViewHistory }) {
   const [channel,         setChannel]         = useState('app')
   const [customerName,    setCustomerName]    = useState('')
   const [customerContact, setCustomerContact] = useState('')
@@ -133,10 +141,31 @@ function NewOrderForm({ formulas, customers, orders, discoverySets, onDiscoveryS
   function removeItem(i) {
     setItems(p => p.filter((_, idx) => idx !== i))
   }
+  // ── สต็อกที่ขายได้จริง — มาจาก db.getSellableStock() (นับเฉพาะ batch ที่บรรจุขวดแล้ว) ──
+  const sizesFor = (fid) => (stockMap?.[fid]?.sizes || []).filter(s => s.remaining > 0)
+  function remainingFor(fid, ml, exceptIndex = -1) {
+    const total = sizesFor(fid).find(s => Number(s.bottle_ml) === Number(ml))?.remaining ?? 0
+    // หักจำนวนที่แถวอื่นในบิลเดียวกันจองไปแล้ว กันรวมกันเกินของที่มี
+    const usedElsewhere = items.reduce((sum, o, idx) =>
+      (idx !== exceptIndex && String(o.formula_id) === String(fid) && Number(o.bottle_ml) === Number(ml))
+        ? sum + (parseInt(o.qty) || 0) : sum, 0)
+    return total - usedElsewhere
+  }
+
   function updateItem(i, field, value) {
     setItems(p => p.map((it, idx) => {
       if (idx !== i) return it
       const updated = { ...it, [field]: value }
+      // เปลี่ยนกลิ่น → เด้งไปขนาดที่มีของจริง (ถ้าขนาดเดิมหมด) แล้วเติมราคาให้
+      if (field === 'formula_id') {
+        const sizes = sizesFor(value)
+        const stillOk = sizes.some(sz => Number(sz.bottle_ml) === Number(it.bottle_ml))
+        if (!stillOk && sizes.length) updated.bottle_ml = sizes[0].bottle_ml
+        if (BOTTLE_SIZE_PRICES[Number(updated.bottle_ml)] != null) {
+          updated.unit_price = String(BOTTLE_SIZE_PRICES[Number(updated.bottle_ml)])
+          updated.original_price = ''
+        }
+      }
       // เปลี่ยนขนาดขวด → เติมราคาเต็มตามที่ fix ไว้ให้อัตโนมัติ (ถ้ามีราคากำหนดไว้สำหรับขนาดนั้น)
       if (field === 'bottle_ml' && BOTTLE_SIZE_PRICES[Number(value)] != null) {
         updated.unit_price = String(BOTTLE_SIZE_PRICES[Number(value)])
@@ -192,6 +221,17 @@ function NewOrderForm({ formulas, customers, orders, discoverySets, onDiscoveryS
     if (savingRef.current) return // กันกดซ้ำ — เช็คทันทีไม่รอ React re-render
     if (!customerName.trim()) return alert('กรอกชื่อลูกค้าก่อนค่ะ')
     if (items.every(it => !it.formula_id)) return alert('เลือกสินค้าอย่างน้อย 1 รายการ')
+    // กันบันทึกบิลที่ของไม่พอ — จะได้ไม่ไปเจอตอนกดจ่ายทีหลัง
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i]
+      if (!it.formula_id) continue
+      const avail = remainingFor(it.formula_id, it.bottle_ml, i)
+      const want  = parseInt(it.qty) || 0
+      if (want > avail) {
+        const fname = formulas.find(f => String(f.id) === String(it.formula_id))?.name || 'สินค้า'
+        return alert(`${fname} ${it.bottle_ml}ml เหลือแค่ ${avail} ขวด แต่ใส่ไว้ ${want} ขวดค่ะ`)
+      }
+    }
     if (redeemType === 'perfume_2ml' && !redeemFormulaId) return alert('เลือกกลิ่นที่จะแถม 2ml ก่อนค่ะ')
     const isExternal = !QR_CHANNELS.includes(channel)
     savingRef.current = true
@@ -517,14 +557,20 @@ function NewOrderForm({ formulas, customers, orders, discoverySets, onDiscoveryS
             <select value={it.formula_id} onChange={e => updateItem(i, 'formula_id', e.target.value)}
               style={{ ...inputStyle, flex:1, minWidth:0 }}>
               <option value="">-- เลือกกลิ่น --</option>
-              <optgroup label="Original">
-                {formulas.filter(f => (f.formula_type || 'original') === 'original')
-                  .map(f => <option key={f.id} value={f.id}>{f.name}</option>)}
-              </optgroup>
-              <optgroup label="Inspired">
-                {formulas.filter(f => f.formula_type === 'inspired')
-                  .map(f => <option key={f.id} value={f.id}>{f.name}</option>)}
-              </optgroup>
+              {LOT_GROUPS.map(g => {
+                const list = formulas.filter(f =>
+                  (f.lot_status || 'active') === g.key && sizesFor(f.id).length > 0)
+                if (!list.length) return null
+                return (
+                  <optgroup key={g.key} label={g.label}>
+                    {list.map(f => (
+                      <option key={f.id} value={f.id}>
+                        {f.name} — เหลือ {stockMap?.[f.id]?.totalRemaining ?? 0} ขวด
+                      </option>
+                    ))}
+                  </optgroup>
+                )
+              })}
             </select>
             {items.length > 1 && (
               <button onClick={() => removeItem(i)}
@@ -540,14 +586,35 @@ function NewOrderForm({ formulas, customers, orders, discoverySets, onDiscoveryS
                 letterSpacing:.3, marginBottom:3 }}>ขนาด (ml)</div>
               <select value={it.bottle_ml} onChange={e => updateItem(i, 'bottle_ml', e.target.value)}
                 style={{ ...inputStyle, width:'100%', boxSizing:'border-box' }}>
-                {BOTTLE_SIZES.map(ml => <option key={ml} value={ml}>{ml} ml</option>)}
+                {(it.formula_id ? sizesFor(it.formula_id).map(sz => sz.bottle_ml) : BOTTLE_SIZES)
+                  .map(ml => (
+                    <option key={ml} value={ml}>
+                      {ml} ml{it.formula_id ? ` (เหลือ ${remainingFor(it.formula_id, ml, i)})` : ''}
+                    </option>
+                  ))}
               </select>
             </div>
             <div style={{ flex:1, minWidth:0 }}>
               <div style={{ fontSize:9.5, color:S.textLt, textTransform:'uppercase',
                 letterSpacing:.3, marginBottom:3 }}>จำนวน</div>
-              <input type="number" value={it.qty} onChange={e => updateItem(i, 'qty', e.target.value)}
-                placeholder="จำนวน" style={{ ...inputStyle, width:'100%', boxSizing:'border-box' }}/>
+              {(() => {
+                const avail = it.formula_id ? remainingFor(it.formula_id, it.bottle_ml, i) : null
+                const over  = avail != null && (parseInt(it.qty) || 0) > avail
+                return (
+                  <>
+                    <input type="number" min="1" value={it.qty}
+                      onChange={e => updateItem(i, 'qty', e.target.value)}
+                      placeholder="จำนวน"
+                      style={{ ...inputStyle, width:'100%', boxSizing:'border-box',
+                        borderColor: over ? S.red : S.border }}/>
+                    {over && (
+                      <div style={{ fontSize:9.5, color:S.red, marginTop:3 }}>
+                        เหลือแค่ {avail} ขวด
+                      </div>
+                    )}
+                  </>
+                )
+              })()}
             </div>
             <div style={{ flex:1.2, minWidth:0 }}>
               <div style={{ fontSize:9.5, color:S.textLt, textTransform:'uppercase',
@@ -565,35 +632,24 @@ function NewOrderForm({ formulas, customers, orders, discoverySets, onDiscoveryS
               ส่วนลด (optional)
             </div>
             
+            {/* ✅ ไม่มีช่อง "ราคาปกติ" ซ้ำแล้ว — ใช้ "ราคาเต็ม" ข้างบนเป็นฐานคิดส่วนลดช่องเดียว */}
             <div style={{ display:'flex', gap:8, marginBottom:8 }}>
-              {/* Original Price */}
               <div style={{ flex:1 }}>
-                <label style={{ fontSize:10, color:S.textLt }}>ราคาปกติ</label>
-                <input
-                  type="number"
-                  value={it.original_price || it.unit_price || ''}
-                  onChange={e => updateItem(i, 'original_price', e.target.value)}
-                  placeholder={it.unit_price}
-                  style={{ ...inputStyle, fontSize:12 }}
-                />
-              </div>
-              
-              {/* Discount Type */}
-              <div style={{ flex:0.8 }}>
                 <label style={{ fontSize:10, color:S.textLt }}>ชนิด</label>
                 <select
                   value={it.discount_type || ''}
                   onChange={e => updateItem(i, 'discount_type', e.target.value || null)}
                   style={{ ...inputStyle, fontSize:12 }}>
                   <option value="">ไม่มี</option>
-                  <option value="fixed">บาท</option>
-                  <option value="percent">%</option>
+                  <option value="fixed">ลดเป็นบาท</option>
+                  <option value="percent">ลดเป็น %</option>
                 </select>
               </div>
-              
-              {/* Discount Value */}
-              <div style={{ flex:0.8 }}>
-                <label style={{ fontSize:10, color:S.textLt }}>จำนวน</label>
+
+              <div style={{ flex:1 }}>
+                <label style={{ fontSize:10, color:S.textLt }}>
+                  {it.discount_type === 'percent' ? 'ลดกี่ %' : 'ลดกี่บาท (ต่อขวด)'}
+                </label>
                 <input
                   type="number"
                   value={it.discount_value || ''}
@@ -614,21 +670,28 @@ function NewOrderForm({ formulas, customers, orders, discoverySets, onDiscoveryS
               style={{ ...inputStyle, fontSize:12, marginBottom:8 }}
             />
             
-            {/* Display calculated price */}
+            {/* สรุปราคา — คิดต่อขวดก่อน แล้วคูณจำนวน ให้เห็นยอดเก็บจริง */}
             {it.discount_type && (() => {
               const baseOriginal = parseFloat(it.original_price) || parseFloat(it.unit_price) || 0
               const discountVal  = parseFloat(it.discount_value) || 0
+              const qtyNum       = parseInt(it.qty) || 1
               const finalPrice   = it.discount_type === 'fixed'
                 ? baseOriginal - discountVal
                 : baseOriginal * (1 - discountVal / 100)
               return (
-                <div style={{ padding:'8px', background:S.goldLt, borderRadius:6,
-                  fontSize:11, color:S.ink }}>
-                  {it.discount_type === 'fixed' ? (
-                    <>ราคาเก่า {baseOriginal} - {discountVal} = <strong>{finalPrice.toFixed(2)}</strong> บาท</>
-                  ) : (
-                    <>ราคาเก่า {baseOriginal} × (1 - {discountVal}%) = <strong>{finalPrice.toFixed(2)}</strong> บาท</>
-                  )}
+                <div style={{ padding:'8px 10px', background:S.goldLt, borderRadius:6,
+                  fontSize:11, color:S.ink, lineHeight:1.7 }}>
+                  <div>
+                    {it.discount_type === 'fixed'
+                      ? <>ราคาเต็ม ฿{baseOriginal} − ส่วนลด ฿{discountVal}</>
+                      : <>ราคาเต็ม ฿{baseOriginal} − {discountVal}%</>}
+                    {' = '}<strong>฿{finalPrice.toFixed(2)}/ขวด</strong>
+                  </div>
+                  <div style={{ color:S.textMid }}>
+                    × {qtyNum} ขวด = <strong style={{ color:S.gold }}>
+                      ฿{(finalPrice * qtyNum).toLocaleString(undefined, { maximumFractionDigits:2 })}
+                    </strong>
+                  </div>
                 </div>
               )
             })()}
@@ -1552,20 +1615,27 @@ export default function PageOrderBilling() {
   const [customers, setCustomers] = useState([])
   const [orders,    setOrders]    = useState([])
   const [discoverySets, setDiscoverySets] = useState([])
+  const [stockMap,  setStockMap]  = useState({})
   const [loading,   setLoading]   = useState(true)
   const [formKey,   setFormKey]   = useState(0)
 
   async function loadAll() {
-    const [{ data: f }, { data: c }, { data: o }, sets] = await Promise.all([
-      supabase.from('formulas').select('id, name').eq('lot_status', 'active'),
+    // ✅ ดึงสูตรทั้งหมด ไม่กรอง lot_status แล้ว — ใช้ "มีของในสต็อกไหม" เป็นตัวตัดสินแทน
+    // (เดิมกรอง active อย่างเดียว ทำให้ของที่ผลิตแล้วแต่ status ยังเป็น planned ขายไม่ได้
+    //  และสูตร active ที่ยังไม่เคยผลิตกลับโผล่ให้เลือกจนบิลค้างตอนกดจ่าย)
+    // ดึงชื่อครบทุกสูตรยังช่วยให้ประวัติออเดอร์เก่าไม่ขึ้นเป็น "-" ด้วย
+    const [{ data: f }, { data: c }, { data: o }, sets, stock] = await Promise.all([
+      supabase.from('formulas').select('id, name, lot_status, formula_type').order('name'),
       supabase.from('customers').select('*').order('name'),
       supabase.from('orders').select('*, order_items(*)').order('created_at', { ascending:false }),
       db.getDiscoverySets(),
+      db.getSellableStock(),
     ])
     setFormulas(f || [])
     setCustomers(c || [])
     setOrders((o || []).map(ord => ({ ...ord, items: ord.order_items || [] })))
     setDiscoverySets(sets || [])
+    setStockMap(stock || {})
     setLoading(false)
   }
 
@@ -1642,7 +1712,7 @@ export default function PageOrderBilling() {
 
       {tab === 'new' && (
         <NewOrderForm key={formKey} formulas={formulas} customers={customers} orders={orders}
-          discoverySets={discoverySets} onDiscoverySetsChanged={loadAll}
+          discoverySets={discoverySets} stockMap={stockMap} onDiscoverySetsChanged={loadAll}
           onSaved={() => { loadAll(); setFormKey(k => k+1) }}
           onOrderSaved={loadAll}
           onViewHistory={() => { loadAll(); setTab('history') }}/>
