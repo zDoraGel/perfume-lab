@@ -68,7 +68,16 @@ const LOT_GROUPS = [
   { key:'active',  label:'พร้อมขาย' },
   { key:'special', label:'พิเศษ / Limited' },
   { key:'planned', label:'ยังไม่เปิดตัว (แต่มีของ)' },
+  { key:'blend',   label:'My Blends' },
 ]
+
+// สินค้าในบิลมาจาก 2 ตาราง id ชนกันได้ เลยอ้างด้วยคีย์สตริง 'f:<formula_id>' | 'b:<version_id>'
+function parseSel(sel) {
+  const [kind, id] = String(sel || '').split(':')
+  if (kind === 'f' && id) return { kind:'formula', id: parseInt(id) }
+  if (kind === 'b' && id) return { kind:'blend',   id: parseInt(id) }
+  return null
+}
 
 const CHANNELS = [
   { value:'app',       label:'แอป (QR PromptPay)' },
@@ -88,7 +97,7 @@ function NewOrderForm({ formulas, customers, orders, discoverySets, stockMap, on
   const [customerBirth,   setCustomerBirth]   = useState('')
   const [existingId,      setExistingId]      = useState(null)
   const [items,           setItems]           = useState([
-    { formula_id:'', bottle_ml:15, qty:1, unit_price:String(BOTTLE_SIZE_PRICES[15]), original_price:'', discount_type:null, discount_value:'', discount_reason:'' }
+    { sel:'', bottle_ml:15, qty:1, unit_price:String(BOTTLE_SIZE_PRICES[15]), original_price:'', discount_type:null, discount_value:'', discount_reason:'' }
   ])
   const [promptpay,       setPromptpay]       = useState(DEFAULT_PROMPTPAY)
   const [notes,           setNotes]           = useState('')
@@ -103,7 +112,7 @@ function NewOrderForm({ formulas, customers, orders, discoverySets, stockMap, on
   const savingRef = useRef(false) // กันกดบันทึกซ้ำแบบ synchronous — ไม่ต้องรอ React re-render
 
   function addItem() {
-    setItems(p => [...p, { formula_id:'', bottle_ml:15, qty:1, unit_price:String(BOTTLE_SIZE_PRICES[15]), original_price:'', discount_type:null, discount_value:'', discount_reason:'' }])
+    setItems(p => [...p, { sel:'', bottle_ml:15, qty:1, unit_price:String(BOTTLE_SIZE_PRICES[15]), original_price:'', discount_type:null, discount_value:'', discount_reason:'' }])
   }
   const [showSetPicker,  setShowSetPicker]  = useState(false)
   const [showSetManager, setShowSetManager] = useState(false)
@@ -123,7 +132,7 @@ function NewOrderForm({ formulas, customers, orders, discoverySets, stockMap, on
         ? Math.round((totalDiscount - perItem * (n - 1)) * 100) / 100
         : perItem
       return {
-        formula_id: String(it.formula?.id || ''),
+        sel: it.formula?.id ? `f:${it.formula.id}` : '',
         bottle_ml: 5, qty: 1,
         unit_price: String(unitFull),
         original_price: String(unitFull),
@@ -133,7 +142,7 @@ function NewOrderForm({ formulas, customers, orders, discoverySets, stockMap, on
       }
     })
     setItems(p => {
-      const isEmptyStart = p.length === 1 && !p[0].formula_id
+      const isEmptyStart = p.length === 1 && !p[0].sel
       return isEmptyStart ? newItems : [...p, ...newItems]
     })
     setShowSetPicker(false)
@@ -142,12 +151,13 @@ function NewOrderForm({ formulas, customers, orders, discoverySets, stockMap, on
     setItems(p => p.filter((_, idx) => idx !== i))
   }
   // ── สต็อกที่ขายได้จริง — มาจาก db.getSellableStock() (นับเฉพาะ batch ที่บรรจุขวดแล้ว) ──
-  const sizesFor = (fid) => (stockMap?.[fid]?.sizes || []).filter(s => s.remaining > 0)
-  function remainingFor(fid, ml, exceptIndex = -1) {
-    const total = sizesFor(fid).find(s => Number(s.bottle_ml) === Number(ml))?.remaining ?? 0
+  const sizesFor = (sel) => (stockMap?.[sel]?.sizes || []).filter(s => s.remaining > 0)
+  const productName = (sel) => stockMap?.[sel]?.name || 'สินค้า'
+  function remainingFor(sel, ml, exceptIndex = -1) {
+    const total = sizesFor(sel).find(s => Number(s.bottle_ml) === Number(ml))?.remaining ?? 0
     // หักจำนวนที่แถวอื่นในบิลเดียวกันจองไปแล้ว กันรวมกันเกินของที่มี
     const usedElsewhere = items.reduce((sum, o, idx) =>
-      (idx !== exceptIndex && String(o.formula_id) === String(fid) && Number(o.bottle_ml) === Number(ml))
+      (idx !== exceptIndex && String(o.sel) === String(sel) && Number(o.bottle_ml) === Number(ml))
         ? sum + (parseInt(o.qty) || 0) : sum, 0)
     return total - usedElsewhere
   }
@@ -157,13 +167,18 @@ function NewOrderForm({ formulas, customers, orders, discoverySets, stockMap, on
       if (idx !== i) return it
       const updated = { ...it, [field]: value }
       // เปลี่ยนกลิ่น → เด้งไปขนาดที่มีของจริง (ถ้าขนาดเดิมหมด) แล้วเติมราคาให้
-      if (field === 'formula_id') {
+      if (field === 'sel') {
+        const entry = stockMap?.[value]
         const sizes = sizesFor(value)
         const stillOk = sizes.some(sz => Number(sz.bottle_ml) === Number(it.bottle_ml))
         if (!stillOk && sizes.length) updated.bottle_ml = sizes[0].bottle_ml
-        if (BOTTLE_SIZE_PRICES[Number(updated.bottle_ml)] != null) {
+        updated.original_price = ''
+        if (entry?.kind === 'blend') {
+          // My Blends: 1 version = 1 ขนาดขวด และมีราคาของตัวเอง
+          updated.bottle_ml = sizes[0]?.bottle_ml ?? updated.bottle_ml
+          updated.unit_price = entry.sell_price != null ? String(entry.sell_price) : ''
+        } else if (BOTTLE_SIZE_PRICES[Number(updated.bottle_ml)] != null) {
           updated.unit_price = String(BOTTLE_SIZE_PRICES[Number(updated.bottle_ml)])
-          updated.original_price = ''
         }
       }
       // เปลี่ยนขนาดขวด → เติมราคาเต็มตามที่ fix ไว้ให้อัตโนมัติ (ถ้ามีราคากำหนดไว้สำหรับขนาดนั้น)
@@ -220,16 +235,18 @@ function NewOrderForm({ formulas, customers, orders, discoverySets, stockMap, on
   async function saveOrder() {
     if (savingRef.current) return // กันกดซ้ำ — เช็คทันทีไม่รอ React re-render
     if (!customerName.trim()) return alert('กรอกชื่อลูกค้าก่อนค่ะ')
-    if (items.every(it => !it.formula_id)) return alert('เลือกสินค้าอย่างน้อย 1 รายการ')
+    if (items.every(it => !it.sel)) return alert('เลือกสินค้าอย่างน้อย 1 รายการ')
     // กันบันทึกบิลที่ของไม่พอ — จะได้ไม่ไปเจอตอนกดจ่ายทีหลัง
     for (let i = 0; i < items.length; i++) {
       const it = items[i]
-      if (!it.formula_id) continue
-      const avail = remainingFor(it.formula_id, it.bottle_ml, i)
+      if (!it.sel) continue
+      const avail = remainingFor(it.sel, it.bottle_ml, i)
       const want  = parseInt(it.qty) || 0
       if (want > avail) {
-        const fname = formulas.find(f => String(f.id) === String(it.formula_id))?.name || 'สินค้า'
-        return alert(`${fname} ${it.bottle_ml}ml เหลือแค่ ${avail} ขวด แต่ใส่ไว้ ${want} ขวดค่ะ`)
+        return alert(`${productName(it.sel)} ${it.bottle_ml}ml เหลือแค่ ${avail} ขวด แต่ใส่ไว้ ${want} ขวดค่ะ`)
+      }
+      if (!(parseFloat(it.unit_price) > 0)) {
+        return alert(`${productName(it.sel)} ยังไม่ได้ใส่ราคาค่ะ`)
       }
     }
     if (redeemType === 'perfume_2ml' && !redeemFormulaId) return alert('เลือกกลิ่นที่จะแถม 2ml ก่อนค่ะ')
@@ -269,14 +286,17 @@ function NewOrderForm({ formulas, customers, orders, discoverySets, stockMap, on
         .select().single()
       if (orderErr) throw orderErr
 
-      const validItems = items.filter(it => it.formula_id)
+      const validItems = items.filter(it => it.sel)
       const itemRows = validItems.map(it => {
         const originalPrice = parseFloat(it.original_price) || parseFloat(it.unit_price) || 0
         const qty = parseInt(it.qty) || 1
         const finalPrice = itemFinalPrice(it)
+        const ref = parseSel(it.sel)
         return {
           order_id: order.id,
-          formula_id: parseInt(it.formula_id),
+          formula_id: ref?.kind === 'formula' ? ref.id : null,
+          adaptation_version_id: ref?.kind === 'blend' ? ref.id : null,
+          product_name: productName(it.sel), // ใช้โชว์ในใบเสร็จรอบนี้ ไม่ได้บันทึกลง DB
           bottle_ml: it.bottle_ml || null,
           qty: qty,
           original_price: originalPrice,
@@ -293,6 +313,8 @@ function NewOrderForm({ formulas, customers, orders, discoverySets, stockMap, on
         itemRows.push({
           order_id: order.id,
           formula_id: parseInt(redeemFormulaId),
+          adaptation_version_id: null,
+          product_name: formulas.find(f => f.id === parseInt(redeemFormulaId))?.name || '',
           bottle_ml: 2,
           qty: 1,
           original_price: 0,
@@ -304,7 +326,9 @@ function NewOrderForm({ formulas, customers, orders, discoverySets, stockMap, on
         })
       }
 
-      const { error: itemsErr } = await supabase.from('order_items').insert(itemRows)
+      // product_name เป็นแค่ข้อมูลโชว์ ไม่มีคอลัมน์นี้ใน DB — ตัดออกก่อน insert
+      const { error: itemsErr } = await supabase.from('order_items')
+        .insert(itemRows.map(({ product_name, ...row }) => row))
       if (itemsErr) throw itemsErr
 
       // ช่องทางนอกแอป = จ่ายแล้วจริง → ตัดสต็อก + ให้แต้มทันที
@@ -554,18 +578,21 @@ function NewOrderForm({ formulas, customers, orders, discoverySets, stockMap, on
         <div key={i} style={{ marginBottom:12, border:`1px solid ${S.border}`, borderRadius:8, padding:10, background:S.bg }}>
           {/* แถว 1: เลือกกลิ่น (เต็มแถว) */}
           <div style={{ display:'flex', gap:6, alignItems:'center', marginBottom:8 }}>
-            <select value={it.formula_id} onChange={e => updateItem(i, 'formula_id', e.target.value)}
+            <select value={it.sel} onChange={e => updateItem(i, 'sel', e.target.value)}
               style={{ ...inputStyle, flex:1, minWidth:0 }}>
               <option value="">-- เลือกกลิ่น --</option>
               {LOT_GROUPS.map(g => {
-                const list = formulas.filter(f =>
-                  (f.lot_status || 'active') === g.key && sizesFor(f.id).length > 0)
+                const list = Object.values(stockMap || {})
+                  .filter(e => e.group === g.key && e.totalRemaining > 0)
+                  .sort((a, b) => a.name.localeCompare(b.name, 'th'))
                 if (!list.length) return null
                 return (
                   <optgroup key={g.key} label={g.label}>
-                    {list.map(f => (
-                      <option key={f.id} value={f.id}>
-                        {f.name} — เหลือ {stockMap?.[f.id]?.totalRemaining ?? 0} ขวด
+                    {list.map(e => (
+                      <option key={e.key} value={e.key}>
+                        {e.name}
+                        {e.kind === 'blend' ? ` ${e.sizes[0]?.bottle_ml}ml` : ''}
+                        {' — เหลือ '}{e.totalRemaining} ขวด
                       </option>
                     ))}
                   </optgroup>
@@ -586,10 +613,10 @@ function NewOrderForm({ formulas, customers, orders, discoverySets, stockMap, on
                 letterSpacing:.3, marginBottom:3 }}>ขนาด (ml)</div>
               <select value={it.bottle_ml} onChange={e => updateItem(i, 'bottle_ml', e.target.value)}
                 style={{ ...inputStyle, width:'100%', boxSizing:'border-box' }}>
-                {(it.formula_id ? sizesFor(it.formula_id).map(sz => sz.bottle_ml) : BOTTLE_SIZES)
+                {(it.sel ? sizesFor(it.sel).map(sz => sz.bottle_ml) : BOTTLE_SIZES)
                   .map(ml => (
                     <option key={ml} value={ml}>
-                      {ml} ml{it.formula_id ? ` (เหลือ ${remainingFor(it.formula_id, ml, i)})` : ''}
+                      {ml} ml{it.sel ? ` (เหลือ ${remainingFor(it.sel, ml, i)})` : ''}
                     </option>
                   ))}
               </select>
@@ -598,7 +625,7 @@ function NewOrderForm({ formulas, customers, orders, discoverySets, stockMap, on
               <div style={{ fontSize:9.5, color:S.textLt, textTransform:'uppercase',
                 letterSpacing:.3, marginBottom:3 }}>จำนวน</div>
               {(() => {
-                const avail = it.formula_id ? remainingFor(it.formula_id, it.bottle_ml, i) : null
+                const avail = it.sel ? remainingFor(it.sel, it.bottle_ml, i) : null
                 const over  = avail != null && (parseInt(it.qty) || 0) > avail
                 return (
                   <>
@@ -873,10 +900,11 @@ function ExternalSaleResult({ order, formulas, onNewOrder, onViewHistory }) {
         marginBottom:14 }}>
         {order.items.map((it, i) => {
           const f = formulas.find(x => x.id === it.formula_id)
+          const label = it.product_name || f?.name || '-'
           return (
             <div key={i} style={{ display:'flex', justifyContent:'space-between',
               fontSize:12.5, color:S.ink, padding:'4px 0' }}>
-              <span>{f?.name || '-'} × {it.qty}</span>
+              <span>{label} × {it.qty}</span>
               <span>฿{it.subtotal.toLocaleString()}</span>
             </div>
           )
@@ -1006,9 +1034,10 @@ function OrderQrResult({ order, formulas, promptpay, onNewOrder, onViewHistory }
         background:'#fff', borderRadius:10, padding:'10px 14px' }}>
         {order.items.map((it, i) => {
           const f = formulas.find(x => x.id === it.formula_id)
+          const label = it.product_name || f?.name || '-'
           return (
             <div key={i} style={{ display:'flex', justifyContent:'space-between', padding:'4px 0' }}>
-              <span>{f?.name || '-'} × {it.qty}</span>
+              <span>{label} × {it.qty}</span>
               <span>฿{it.subtotal.toLocaleString()}</span>
             </div>
           )
@@ -1082,7 +1111,7 @@ function OrderQrResult({ order, formulas, promptpay, onNewOrder, onViewHistory }
 }
 
 // ── การ์ดออเดอร์เดี่ยว (ใช้ซ้ำในกลุ่มลูกค้า) ──────────────────────────────────────
-function OrderCard({ o, cust, formulaName, isOpen, onToggle, onMarkPaid, copiedId, onCopyLink }) {
+function OrderCard({ o, cust, itemName, isOpen, onToggle, onMarkPaid, copiedId, onCopyLink }) {
   const statusColor = o.status === 'paid' ? S.green : o.status === 'cancelled' ? S.red : S.gold
   const statusBg    = o.status === 'paid' ? '#eef4f0' : o.status === 'cancelled' ? '#fdf0ee' : S.goldLt
   return (
@@ -1115,7 +1144,7 @@ function OrderCard({ o, cust, formulaName, isOpen, onToggle, onMarkPaid, copiedI
           {(o.items || []).map((it, idx) => (
             <div key={idx} style={{ display:'flex', justifyContent:'space-between',
               fontSize:12, color:S.ink, padding:'3px 0' }}>
-              <span>{formulaName(it.formula_id)} {it.bottle_ml ? `${it.bottle_ml}ml` : ''} × {it.qty}</span>
+              <span>{itemName(it)} {it.bottle_ml ? `${it.bottle_ml}ml` : ''} × {it.qty}</span>
               <span style={{ color:S.textMid }}>฿{(it.subtotal || 0).toLocaleString()}</span>
             </div>
           ))}
@@ -1170,7 +1199,7 @@ function OrderCard({ o, cust, formulaName, isOpen, onToggle, onMarkPaid, copiedI
 }
 
 // ── ประวัติออเดอร์ — group ตามลูกค้า ────────────────────────────────────────────
-function OrderHistory({ orders, customers, formulas, onMarkPaid }) {
+function OrderHistory({ orders, customers, formulas, blendNames, onMarkPaid }) {
   const [copiedId,      setCopiedId]      = useState(null)
   const [expandedGroup, setExpandedGroup] = useState(null) // customer_id ที่เปิดอยู่
   const [expandedOrder, setExpandedOrder] = useState(null) // order_id ที่เปิดอยู่
@@ -1183,8 +1212,9 @@ function OrderHistory({ orders, customers, formulas, onMarkPaid }) {
     })
   }
 
-  function formulaName(id) {
-    return formulas.find(f => f.id === id)?.name || '-'
+  function itemName(it) {
+    if (it.adaptation_version_id) return blendNames?.[it.adaptation_version_id] || 'My Blend'
+    return formulas.find(f => f.id === it.formula_id)?.name || '-'
   }
 
   if (orders.length === 0) {
@@ -1250,7 +1280,7 @@ function OrderHistory({ orders, customers, formulas, onMarkPaid }) {
             {isOpen && (
               <div style={{ marginTop:10, display:'flex', flexDirection:'column', gap:6 }}>
                 {group.map(o => (
-                  <OrderCard key={o.id} o={o} cust={cust} formulaName={formulaName}
+                  <OrderCard key={o.id} o={o} cust={cust} itemName={itemName}
                     isOpen={expandedOrder === o.id}
                     onToggle={() => setExpandedOrder(expandedOrder === o.id ? null : o.id)}
                     onMarkPaid={onMarkPaid}
@@ -1616,6 +1646,7 @@ export default function PageOrderBilling() {
   const [orders,    setOrders]    = useState([])
   const [discoverySets, setDiscoverySets] = useState([])
   const [stockMap,  setStockMap]  = useState({})
+  const [blendNames, setBlendNames] = useState({})
   const [loading,   setLoading]   = useState(true)
   const [formKey,   setFormKey]   = useState(0)
 
@@ -1631,6 +1662,12 @@ export default function PageOrderBilling() {
       db.getDiscoverySets(),
       db.getSellableStock(),
     ])
+    // ชื่อ My Blends ทุก version — ใช้โชว์ในประวัติออเดอร์ (ไม่กรอง is_sellable เพราะของเก่าต้องอ่านออก)
+    const { data: bvAll } = await supabase
+      .from('adaptation_versions').select('id, ver, adaptation:adaptations(name)')
+    const bNames = {}
+    ;(bvAll || []).forEach(v => { bNames[v.id] = `${v.adaptation?.name || 'My Blend'} V${v.ver}` })
+    setBlendNames(bNames)
     setFormulas(f || [])
     setCustomers(c || [])
     setOrders((o || []).map(ord => ({ ...ord, items: ord.order_items || [] })))
@@ -1719,7 +1756,7 @@ export default function PageOrderBilling() {
       )}
       {tab === 'history' && (
         <OrderHistory orders={orders} customers={customers} formulas={formulas}
-          onMarkPaid={markPaid}/>
+          blendNames={blendNames} onMarkPaid={markPaid}/>
       )}
       {tab === 'customers' && (
         <CustomerList customers={customers} orders={orders} onUpdated={loadAll}/>

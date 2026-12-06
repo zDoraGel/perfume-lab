@@ -732,6 +732,9 @@ function VersionCard({ v, materials, onUpdate, blendName }) {
               {saving ? '...' : 'Update'}
             </button>
           </div>
+          <div style={{ fontSize:10, color:S.textLt, marginBottom:8, lineHeight:1.5 }}>
+            ยอดนี้รวมที่ขายผ่านบิลแล้วอัตโนมัติ — แก้มือเฉพาะตอนขายนอกระบบ
+          </div>
 
           {!isReady && (
             <div style={{ fontSize:11, color:'#4a6aa8' }}>
@@ -1185,6 +1188,11 @@ export default function PageMyBlends() {
                       {b.source_supplier || b.source_name}
                       {b.source_cost && ` · ฿${b.source_cost}/g`}
                     </div>
+                    {b.is_sellable && (
+                      <div style={{ fontSize:10, color:S.green, fontWeight:600, marginTop:3 }}>
+                        🛒 เปิดขายในบิลแล้ว
+                      </div>
+                    )}
                     {b.goal && <div style={{ fontSize:11, color:S.textMid, marginTop:4 }}>{b.goal}</div>}
                     <div style={{ fontSize:11, color:S.gold, fontWeight:500, marginTop:8 }}>ดู record →</div>
                   </div>
@@ -1295,6 +1303,21 @@ export default function PageMyBlends() {
                       💰 ซื้อ
                     </button>
                   )}
+                  <button onClick={async () => {
+                    const next = !selected.is_sellable
+                    await supabase.from('adaptations').update({ is_sellable: next }).eq('id', selected.id)
+                    setSelected(s => ({ ...s, is_sellable: next }))
+                    reload()
+                  }}
+                    title="เปิดไว้ = โผล่ให้เลือกในหน้าเปิดบิล"
+                    style={{ fontSize:11, fontWeight:600,
+                      color: selected.is_sellable ? S.green : S.textMid,
+                      background: selected.is_sellable ? S.greenBg : 'transparent',
+                      border:`1px solid ${selected.is_sellable ? '#c5dfc8' : S.border}`,
+                      borderRadius:16, padding:'3px 10px', cursor:'pointer',
+                      fontFamily:'Inter,sans-serif' }}>
+                    {selected.is_sellable ? '🛒 เปิดขายอยู่' : '○ ยังไม่เปิดขาย'}
+                  </button>
                   <button onClick={startEditBlend}
                     style={{ fontSize:11, color:S.gold, background:S.white,
                       border:`1px solid ${S.goldBd}`, borderRadius:16,

@@ -700,11 +700,51 @@ export const db = {
 
       // ── รอบที่ 1: วางแผน + ตรวจทุกรายการ (อ่านอย่างเดียว ไม่เขียนอะไรเลย) ──
       for (const item of orderItems) {
-        const { formula_id, qty, bottle_ml: itemBottleMl } = item
+        const { formula_id, qty, bottle_ml: itemBottleMl, adaptation_version_id } = item
 
         const qtyBottles = parseInt(qty, 10)
         if (!Number.isFinite(qtyBottles) || qtyBottles <= 0) {
           throw new Error(`order_item ${item.id}: qty ไม่ถูกต้อง (${qty})`)
+        }
+
+        // ── My Blends — หักจาก adaptation_versions แทน production_batches ──
+        // ต้นทุนไม่คิดต่อขวดที่นี่ เพราะหัวเชื้อ blend ถูกบันทึกเป็น expense ตอนซื้อไปแล้ว
+        // (ปุ่ม "💰 ซื้อ" ในหน้า My Blends) — คิดซ้ำจะกลายเป็นหักต้นทุนสองรอบ
+        if (adaptation_version_id) {
+          const { data: v, error: vErr } = await supabase
+            .from('adaptation_versions')
+            .select('id, ver, batch_ml, qty_bottles, qty_sold, blended_at, rest_days, adaptation:adaptations(name, is_sellable)')
+            .eq('id', adaptation_version_id).single()
+          if (vErr || !v) throw new Error(`ไม่พบ My Blend version ${adaptation_version_id}`)
+
+          const bname = `${v.adaptation?.name || 'My Blend'} V${v.ver}`
+          if (v.adaptation?.is_sellable !== true) {
+            throw new Error(`${bname}: ยังไม่ได้เปิดขาย (ยังเทสอยู่)`)
+          }
+          if (!this.isBlendReady(v)) {
+            throw new Error(`${bname}: ยังพักไม่ครบ ขายไม่ได้`)
+          }
+          const already   = takenByBatch[`b${v.id}`] || 0
+          const available = Math.floor((v.qty_bottles || 0) - (v.qty_sold || 0) - already)
+          if (qtyBottles > available) {
+            throw new Error(`${bname}: เหลือ ${available} ขวด แต่สั่ง ${qtyBottles} ขวด`)
+          }
+
+          plan.push({
+            kind: 'blend',
+            adaptation_version_id: v.id,
+            newQtySold: (v.qty_sold || 0) + already + qtyBottles,
+            deduct_qty: qtyBottles,
+            batch_bottle_ml: v.batch_ml,
+            name: bname,
+            cost: 0,
+          })
+          takenByBatch[`b${v.id}`] = already + qtyBottles
+          continue
+        }
+
+        if (!formula_id) {
+          throw new Error(`order_item ${item.id}: ไม่ได้ระบุสินค้า`)
         }
 
         if (!(formula_id in batchCache)) {
@@ -797,18 +837,28 @@ export const db = {
 
       // ── รอบที่ 2: ทุกอย่างผ่านแล้ว ค่อยเขียนลง DB ──
       const written = []
-      for (const p of plan) {
-        const { error: batchUpdateErr } = await supabase.from('production_batches')
-          .update({ qty_sold: p.newQtySold }).eq('id', p.batch_id)
-        if (batchUpdateErr) {
-          // เขียนไปบางส่วนแล้วพัง — คืนค่าที่เพิ่งเขียนกลับ เพื่อไม่ให้สต็อกหายฟรี
-          for (const done of written) {
+      const rollback = async () => {
+        for (const done of written) {
+          if (done.kind === 'blend') {
+            await supabase.from('adaptation_versions')
+              .update({ qty_sold: done.prevQtySold }).eq('id', done.id)
+          } else {
             await supabase.from('production_batches')
-              .update({ qty_sold: done.prevQtySold }).eq('id', done.batch_id)
+              .update({ qty_sold: done.prevQtySold }).eq('id', done.id)
           }
-          throw new Error(`อัปเดตสต็อก batch ${p.batch_id} ไม่สำเร็จ: ${batchUpdateErr.message}`)
         }
-        written.push({ batch_id: p.batch_id, prevQtySold: p.newQtySold - p.deduct_qty })
+      }
+      for (const p of plan) {
+        const table = p.kind === 'blend' ? 'adaptation_versions' : 'production_batches'
+        const rowId = p.kind === 'blend' ? p.adaptation_version_id : p.batch_id
+        const { error: updErr } = await supabase.from(table)
+          .update({ qty_sold: p.newQtySold }).eq('id', rowId)
+        if (updErr) {
+          // เขียนไปบางส่วนแล้วพัง — คืนค่าที่เพิ่งเขียนกลับ เพื่อไม่ให้สต็อกหายฟรี
+          await rollback()
+          throw new Error(`อัปเดตสต็อก ${table} ${rowId} ไม่สำเร็จ: ${updErr.message}`)
+        }
+        written.push({ kind: p.kind, id: rowId, prevQtySold: p.newQtySold - p.deduct_qty })
       }
 
       // mark ว่าตัดสต็อกของ order นี้แล้ว พร้อมอัปเดต status เป็น paid + เก็บต้นทุนจริงไว้
@@ -816,10 +866,7 @@ export const db = {
         .update({ status: 'paid', stock_deducted: true, cogs: parseFloat(totalCogs.toFixed(2)) })
         .eq('id', orderId)
       if (orderUpdateErr) {
-        for (const done of written) {
-          await supabase.from('production_batches')
-            .update({ qty_sold: done.prevQtySold }).eq('id', done.batch_id)
-        }
+        await rollback()
         throw new Error(`อัปเดตสถานะ order ${orderId} ไม่สำเร็จ: ${orderUpdateErr.message}`)
       }
 
@@ -909,38 +956,77 @@ export const db = {
     return Object.values(map).map(s => ({ ...s, remaining: s.produced - s.sold - s.giveaway }))
   },
 
-  // ── สต็อกที่ขายได้จริง ทุกสูตรในครั้งเดียว ─────────────────────────────────
-  // ใช้คุมช่องเลือกน้ำหอมตอนเปิดบิล — กันเลือกตัวที่ยังไม่ได้ผลิต/หมดแล้ว
-  // อ่านจาก view product_stock ซึ่งนับเฉพาะ stage='bottled' (หัวเชื้อไม่ถูกนับเป็นของพร้อมขาย)
-  // คืนเป็น map: formula_id -> { name, sizes:[{bottle_ml, concentration, remaining}], totalRemaining }
+  // ── สต็อกที่ขายได้จริง รวมทุกแหล่งในครั้งเดียว ─────────────────────────────
+  // ใช้คุมช่องเลือกสินค้าตอนเปิดบิล — กันเลือกตัวที่ยังไม่ได้ผลิต/หมดแล้ว
+  // คืนเป็น map คีย์เป็นสตริง เพราะของมาจาก 2 ตารางที่ id ชนกันได้:
+  //   'f:<formula_id>'            = น้ำหอมสูตรตัวเอง (production_batches ที่ stage='bottled')
+  //   'b:<adaptation_version_id>' = My Blends (adaptation_versions 1 version = 1 ขนาดขวดตายตัว)
   async getSellableStock() {
-    const { data, error } = await supabase
+    const map = {}
+
+    // ── สูตรตัวเอง ──
+    const { data: ps, error: psErr } = await supabase
       .from('product_stock')
       .select('formula_id, formula_name, concentration, bottle_ml, stock_remaining')
-    if (error) {
-      console.error('getSellableStock error:', error)
-      return {}
-    }
-    const map = {}
-    ;(data || []).forEach(r => {
+    if (psErr) console.error('getSellableStock (product_stock) error:', psErr)
+
+    // lot_status ไว้จัดกลุ่มใน dropdown (ไม่ได้ใช้กรอง — "มีของไหม" เป็นตัวตัดสิน)
+    const { data: fRows } = await supabase.from('formulas').select('id, lot_status')
+    const lotById = {}
+    ;(fRows || []).forEach(f => { lotById[f.id] = f.lot_status || 'active' })
+
+    ;(ps || []).forEach(r => {
       const remaining = Math.floor(Number(r.stock_remaining) || 0)
-      if (!map[r.formula_id]) {
-        map[r.formula_id] = {
-          formula_id: r.formula_id,
+      if (remaining <= 0) return
+      const key = `f:${r.formula_id}`
+      if (!map[key]) {
+        map[key] = {
+          key, kind: 'formula', id: r.formula_id,
           name: r.formula_name,
-          sizes: [],
-          totalRemaining: 0,
+          group: lotById[r.formula_id] || 'active',
+          sizes: [], totalRemaining: 0, sell_price: null,
         }
       }
-      map[r.formula_id].sizes.push({
-        bottle_ml: r.bottle_ml,
-        concentration: r.concentration,
-        remaining,
-      })
-      map[r.formula_id].totalRemaining += remaining
+      map[key].sizes.push({ bottle_ml: r.bottle_ml, concentration: r.concentration, remaining })
+      map[key].totalRemaining += remaining
     })
     Object.values(map).forEach(f => f.sizes.sort((a, b) => a.bottle_ml - b.bottle_ml))
+
+    // ── My Blends ──
+    // ขายได้เมื่อ: blend ถูกเปิดขาย (is_sellable) + ยังมีขวดเหลือ + พ้นช่วง rest แล้ว
+    const { data: bv, error: bvErr } = await supabase
+      .from('adaptation_versions')
+      .select('id, ver, batch_ml, qty_bottles, qty_sold, sell_price, blended_at, rest_days, adaptation:adaptations(id, name, is_sellable)')
+    if (bvErr) console.error('getSellableStock (adaptation_versions) error:', bvErr)
+
+    ;(bv || []).forEach(v => {
+      const a = v.adaptation
+      if (!a || a.is_sellable !== true) return
+      const remaining = Math.floor((v.qty_bottles || 0) - (v.qty_sold || 0))
+      if (remaining <= 0) return
+      if (!this.isBlendReady(v)) return
+      const key = `b:${v.id}`
+      map[key] = {
+        key, kind: 'blend', id: v.id,
+        name: `${a.name} V${v.ver}`,
+        blend_id: a.id, blend_name: a.name, ver: v.ver,
+        group: 'blend',
+        sizes: [{ bottle_ml: v.batch_ml, concentration: null, remaining }],
+        totalRemaining: remaining,
+        sell_price: v.sell_price != null ? Number(v.sell_price) : null,
+      }
+    })
+
     return map
+  },
+
+  // พ้นช่วง rest แล้วหรือยัง — ผสมเสร็จต้องพักก่อนถึงขายได้
+  isBlendReady(v) {
+    if (!v?.blended_at) return true
+    const d = new Date(v.blended_at)
+    if (isNaN(d)) return true
+    d.setDate(d.getDate() + (v.rest_days ?? 14))
+    return d <= new Date()
   },
 
   // ── Dashboard ──────────────────────────────────────────────────────────────
