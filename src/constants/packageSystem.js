@@ -9,7 +9,7 @@ export const CONCENTRATIONS = {
   EdP_Soft: {
     label:       'Eau de Parfum Soft',
     shortLabel:  'Soft',
-    concentration: 0.12,
+    concentration: 0.20,
     longevity:   '4–6 hrs',
     icon:        '○',
     description: 'กลิ่นอ่อนโยน เบาสบาย ใส่ทุกวัน',
@@ -17,7 +17,7 @@ export const CONCENTRATIONS = {
   EdP_Signature: {
     label:       'Eau de Parfum',
     shortLabel:  'Signature',
-    concentration: 0.18,
+    concentration: 0.30,
     longevity:   '6–8 hrs',
     icon:        '◎',
     description: 'กลิ่นชัดเจน เป็นเอกลักษณ์ สูตรมาตรฐาน',
@@ -25,7 +25,7 @@ export const CONCENTRATIONS = {
   EdP_Deep: {
     label:       'Parfum Intense',
     shortLabel:  'Deep',
-    concentration: 0.25,
+    concentration: 0.40,
     longevity:   '10–14 hrs',
     icon:        '◈',
     description: 'เข้มข้นเต็มที่ ติดทน สำหรับผู้ชื่นชอบกลิ่นจัด',
